@@ -1,0 +1,46 @@
+# KEDA ScaledObject — autoscale the qwen-1.5B vLLM engine on inference demand, with scale-to-zero.
+#
+# Two triggers (KEDA takes the MAX desired replicas across them):
+#   1. router incoming-request RATE  -> survives at 0 replicas (scraped from the router, which
+#      stays up), so it ACTIVATES the engine 0->1 and tracks demand. This is what makes
+#      scale-to-zero actually come back.
+#   2. engine QUEUE DEPTH (num_requests_waiting) -> only exists when >=1 replica; drives the
+#      scale-OUT 1->2 under backpressure. This is the one related to "queue depth".
+#
+# Prereqs: KEDA installed; Prometheus reachable at the serverAddress below; a free GPU for the
+# 2nd replica (park the 7b engine: kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=0).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-qwen-1p5b
+  namespace: default
+spec:
+  scaleTargetRef:
+    name: vllm-qwen-1p5b-deployment-vllm   # the Deployment KEDA scales (from `kubectl get deploy`)
+  minReplicaCount: 0      # scale-to-zero when idle -> frees the GPU (cost win)
+  maxReplicaCount: 2      # cap = free GPUs available
+  pollingInterval: 15     # check the metrics every 15s (snappy for the demo)
+  cooldownPeriod: 120     # wait 120s with no demand before scaling back to 0
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:           # scale up fast, down gently (avoid flapping)
+        scaleUp:
+          stabilizationWindowSeconds: 0
+        scaleDown:
+          stabilizationWindowSeconds: 60
+  triggers:
+    # 1) DEMAND from the router (persists at 0 replicas -> handles 0->1 reactivation)
+    - type: prometheus
+      metadata:
+        serverAddress: http://vllm-kube-prometheus-stack-prometheus.default.svc.cluster.local:9090
+        metricName: router_incoming_rate_1p5b
+        query: sum(rate(vllm:num_incoming_requests_total{model="Qwen/Qwen2.5-1.5B-Instruct"}[1m]))
+        threshold: "2"            # target ~2 req/s per replica (scale-out lever)
+        activationThreshold: "0.1" # any real traffic (>0.1 req/s) wakes it from 0
+    # 2) QUEUE DEPTH on the live engine (drives scale-out under backpressure)
+    - type: prometheus
+      metadata:
+        serverAddress: http://vllm-kube-prometheus-stack-prometheus.default.svc.cluster.local:9090
+        metricName: queue_depth_1p5b
+        query: sum(vllm:num_requests_waiting{model_name="Qwen/Qwen2.5-1.5B-Instruct"})
+        threshold: "3"            # >3 requests queued per replica -> add a replica
