@@ -1,6 +1,6 @@
 # Project — Event-Driven Autoscaling (KEDA) with Scale-to-Zero
 
-Autoscale a vLLM engine on **inference demand** — scale **out** under load, **to zero** when idle —
+Autoscale a vLLM engine on **inference demand** — scale **out** under load and scale in **to zero** when idle —
 using **KEDA** reading the Prometheus metrics from the observability project. Built on the same
 `vllm-serving-eks` cluster.
 
