@@ -1,62 +1,75 @@
-# Project — Event-Driven Autoscaling (KEDA) with Scale-to-Zero
+# Project 8 — Event-Driven Autoscaling with KEDA (including scale-to-zero)
 
-Autoscale a vLLM engine on **inference demand** — scale **out** under load and scale in **to zero** when idle —
-using **KEDA** reading the Prometheus metrics from the observability project. Built on the same
-`vllm-serving-eks` cluster.
+Scale a vLLM engine on actual inference demand: out when requests arrive, all the way down to
+**zero pods** when nobody's asking. KEDA does the scaling, reading the Prometheus metrics that
+project 4 set up. Same `vllm-serving-eks` cluster as everything else.
 
-**Checkpoint:** the `qwen-1p5b` engine scales **0 → 1 → 2 → … → 0** driven by request rate +
-queue depth, with no manual `kubectl scale`.
+**Done when:** the `qwen-1p5b` engine walks 0 → 1 → 2 → 0 on its own, driven by request rate and
+queue depth, with no `kubectl scale` from me.
 
 ## Hardware
-Reuses the 2× **g6.xlarge** (NVIDIA L4) GPU nodes. Scale-to-zero needs no extra GPU; scale-out to
-2 replicas uses the GPU freed by parking the 7b engine.
 
-## Why two triggers
-| Trigger | Metric | Role |
+Reuses the 2× **g6.xlarge** (L4) nodes. Scale-to-zero needs no extra GPU, and scaling out to two
+replicas uses the card freed up by parking the 7b engine.
+
+## Why two triggers instead of one
+
+| Trigger | Metric | What it's for |
 |---|---|---|
-| Router incoming rate | `vllm:num_incoming_requests_total{model="…1.5B…"}` | scraped from the **router** → **persists at 0 replicas**, so it wakes the engine **0→1** and tracks demand |
-| Engine queue depth | `vllm:num_requests_waiting{model_name="…1.5B…"}` | the classic backpressure signal; drives **scale-out 1→2**. Only exists at ≥1 replica |
+| Router incoming rate | `vllm:num_incoming_requests_total{model="…1.5B…"}` | Scraped from the **router**, so it still reports when the engine has zero pods. This is what wakes it 0 → 1. |
+| Engine queue depth | `vllm:num_requests_waiting{model_name="…1.5B…"}` | The classic backpressure signal. Drives 1 → 2. Only exists once a pod is running. |
 
-The engine's own metrics vanish when its pod is gone, so a queue-depth-only scaler could never
-reactivate from 0 — the router rate solves that. KEDA scales on the **max** the two ask for.
+Here's the trap. Queue depth is the *right* metric for inference load, so it's tempting to use
+only that. But when the engine scales to zero its pod disappears, and so does its `/metrics`
+endpoint. A queue-depth-only scaler would have nothing to read and could never wake back up. The
+router keeps counting requests whether or not any engine exists, which is what makes 0 → 1
+possible.
+
+KEDA takes whichever of the two asks for more replicas.
 
 ## Deploy
+
 ```bash
 # 1. Install KEDA (one-time)
 helm repo add kedacore https://kedacore.github.io/charts && helm repo update
 helm install keda kedacore/keda --namespace keda --create-namespace
 
-# 2. Free a GPU for the 2nd replica: park the 7b engine (captured already in Project 2)
+# 2. Free a GPU for the second replica by parking the 7b engine
 kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=0
 
 # 3. Apply the autoscaler
 kubectl apply -f keda-scaledobject.yaml
 
-# 4. KEDA creates an HPA under the hood — confirm both exist
+# 4. KEDA creates an HPA under the hood. Both should exist.
 kubectl get scaledobject,hpa
 ```
 
-## Demo / verify (watch it scale)
+That last point is worth internalising: KEDA doesn't replace the HPA, it *writes* one. KEDA's job
+is turning external metrics (Prometheus, Kafka, SQS) into something the HPA can consume, plus the
+0 ↔ 1 transition that the HPA can't do by itself.
+
+## Watch it scale
+
 ```bash
-# terminal 1 — watch replicas + the HPA's view of the metrics live
-kubectl get pods -l app.kubernetes.io/name=vllm-qwen-1p5b -w     # or: watch kubectl get deploy vllm-qwen-1p5b-deployment-vllm
+# terminal 1 — replicas, live
+kubectl get pods -l app.kubernetes.io/name=vllm-qwen-1p5b -w
 
-# Idle ~2 min: replicas should drop to 0 (scale-to-zero). Then drive load (script is local to this repo):
-DURATION=180 RPS=8 MODEL="Qwen/Qwen2.5-1.5B-Instruct" \
-  bash scripts/generate-load.sh
-# Expect: 0 -> 1 (router rate wakes it) -> 2 (queue depth builds) ; then back to 0 after cooldown.
+# Let it idle ~2 min and it should hit 0. Then drive load:
+DURATION=180 RPS=8 MODEL="Qwen/Qwen2.5-1.5B-Instruct" bash scripts/generate-load.sh
+# Expect 0 -> 1 (router rate wakes it) -> 2 (rate keeps climbing) -> 0 after cooldown.
 
-# See KEDA's scaling decisions:
+# What KEDA decided and why:
 kubectl describe scaledobject vllm-qwen-1p5b | sed -n '/Events/,$p'
 kubectl get hpa keda-hpa-vllm-qwen-1p5b -o wide
 ```
 
-## Testing
+## What actually happened
 
-**Under load** — engine activated from 0 and scaled out to 2:
+Under load, activated from zero and scaled out to two:
+
 ```
 $ kubectl get deploy
-vllm-qwen-1p5b-deployment-vllm   0/2   2   0    # 2 desired (pods still booting = cold start)
+vllm-qwen-1p5b-deployment-vllm   0/2   2   0    # 2 desired, pods still booting (cold start)
 vllm-qwen-7b-awq-deployment-vllm 0/0   0   0    # parked to free a GPU
 
 $ kubectl describe scaledobject vllm-qwen-1p5b | sed -n '/Events/,$p'
@@ -65,10 +78,12 @@ Normal  KEDAScaleTargetActivated  72s  keda-operator  Scaled ... from 0 to 1, tr
 $ kubectl get hpa keda-hpa-vllm-qwen-1p5b -o wide
 TARGETS                    MINPODS  MAXPODS  REPLICAS
 3867m/2 (avg), 0/3 (avg)   1        2        2
-#  ^ router rate 3.87 req/s vs 2/replica target -> 2 pods;  queue depth 0/3 (no backlog)
+#  router rate 3.87 req/s against a target of 2 per replica -> 2 pods
+#  queue depth 0/3 -> no backlog
 ```
 
-**After load subsided** — scaled back to zero:
+After the load stopped, back to zero:
+
 ```
 $ kubectl describe scaledobject vllm-qwen-1p5b | sed -n '/Events/,$p'
 Normal  KEDAScaleTargetActivated    6m59s  keda-operator  Scaled ... from 0 to 1, triggered by s0-prometheus
@@ -77,35 +92,38 @@ Normal  KEDAScaleTargetDeactivated  104s   keda-operator  Deactivated ... from 1
 $ kubectl get hpa keda-hpa-vllm-qwen-1p5b -o wide
 TARGETS                                MINPODS  MAXPODS  REPLICAS
 <unknown>/2 (avg), <unknown>/3 (avg)   1        2        0
-#  ^ <unknown> is expected: engine metrics vanish at 0 replicas (why reactivation uses the router metric)
 
 $ kubectl get deploy
-vllm-qwen-1p5b-deployment-vllm   0/0   0   0    # scaled to zero — GPU freed
+vllm-qwen-1p5b-deployment-vllm   0/0   0   0    # scaled to zero, GPU freed
 ```
 
-**Impression:** full hands-off loop (**0 → 2 → 0**, no manual scaling). Activation fired off the
-**router rate** trigger (`s0-prometheus`) — the metric that survives at 0 replicas. Scale-out to 2
-was driven by request rate (3.87 vs 2/replica); **queue depth stayed 0**, i.e. two replicas absorbed
-the load with no backlog. The `<unknown>` targets and `0/2` cold-start window are both expected,
-not faults.
+Reading the run: the full 0 → 2 → 0 loop happened with no manual scaling. Activation came from
+the **router rate** trigger (`s0-prometheus`), the one that survives at zero replicas. Scale-out
+to two was driven by request rate (3.87 against a target of 2), while **queue depth stayed at
+zero**, meaning two replicas absorbed the traffic without ever building a backlog.
 
-## Summary of Important commands used
+Both odd-looking bits are expected, not faults. `<unknown>` targets appear because engine metrics
+don't exist at zero replicas, which is the whole reason reactivation uses the router metric. The
+`0/2` window is cold start: pods are counted as desired before the model has finished loading.
+
+## Commands worth keeping
+
 ```bash
-# --- KEDA install (one-time) ---
+# --- install (one-time) ---
 helm repo add kedacore https://kedacore.github.io/charts && helm repo update
 helm install keda kedacore/keda --namespace keda --create-namespace
 
-# --- deploy / free a GPU ---
-kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=0   # park 7b -> free a GPU
-kubectl apply -f keda-scaledobject.yaml                              # create the autoscaler
+# --- deploy ---
+kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=0   # park 7b, free a GPU
+kubectl apply -f keda-scaledobject.yaml
 
 # --- inspect ---
-kubectl get scaledobject,hpa                                        # KEDA object + the HPA it created
+kubectl get scaledobject,hpa                                        # KEDA object + generated HPA
 kubectl get deploy vllm-qwen-1p5b-deployment-vllm                   # live replica count
-kubectl describe scaledobject vllm-qwen-1p5b | sed -n '/Events/,$p' # KEDA's scale up/down events
-kubectl get hpa keda-hpa-vllm-qwen-1p5b -o wide                     # current metric value vs target
+kubectl describe scaledobject vllm-qwen-1p5b | sed -n '/Events/,$p' # scale up/down events
+kubectl get hpa keda-hpa-vllm-qwen-1p5b -o wide                     # metric value vs target
 
-# --- drive load (local script) ---
+# --- drive load ---
 DURATION=180 RPS=8 MODEL="Qwen/Qwen2.5-1.5B-Instruct" bash scripts/generate-load.sh
 
 # --- teardown ---
@@ -114,18 +132,24 @@ kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=1   # restore 7
 ```
 
 ## Tuning notes
-- `threshold` = target metric value **per replica** (HPA divides total by it). Lower = scales out
-  sooner. `activationThreshold` = the 0→1 wake level (only on triggers that work at 0).
-- `cooldownPeriod` = idle time before scaling to 0. `pollingInterval` = how often KEDA checks.
-- **Scale-to-zero cold-start:** the first request(s) after idle hit the router while the engine is
-  still starting and may 5xx/retry. Production options: keep `minReplicaCount: 1` for latency-
-  critical models, or use the **KEDA HTTP add-on** (request-holding proxy) for seamless 0→1.
-- **Node autoscaling:** scaling past the free GPUs needs Cluster Autoscaler/Karpenter to add a GPU
-  node. Here `maxReplicaCount` is capped to on-hand GPUs.
+
+- **`threshold`** is the target metric value *per replica*. The HPA divides the total by it, so a
+  lower threshold scales out sooner. **`activationThreshold`** is a different thing: it's the
+  0 → 1 wake level, and only applies to triggers that still report at zero.
+- **`cooldownPeriod`** is how long it stays idle before dropping to zero. **`pollingInterval`** is
+  how often KEDA checks.
+- **Cold start is the real cost of scale-to-zero.** The first requests after an idle period hit
+  the router while the engine is still loading, and they may 5xx or retry. Two production
+  answers: keep `minReplicaCount: 1` for latency-critical models and give up the savings, or run
+  the KEDA HTTP add-on, a proxy that holds the request open until the pod is ready.
+- **Node autoscaling is a separate problem.** Scaling past the GPUs you already have needs
+  Cluster Autoscaler or Karpenter to add a node. Here `maxReplicaCount` is deliberately capped to
+  the cards on hand, so KEDA never asks for capacity that can't arrive.
 
 ## Teardown
+
 ```bash
 kubectl delete -f keda-scaledobject.yaml
 kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=1   # restore the 7b engine
-# helm uninstall keda -n keda   # if removing KEDA entirely
+# helm uninstall keda -n keda   # only if removing KEDA entirely
 ```
