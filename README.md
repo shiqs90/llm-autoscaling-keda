@@ -1,16 +1,21 @@
 # Project 8 — Event-Driven Autoscaling with KEDA (including scale-to-zero)
 
 Scale a vLLM engine on actual inference demand: out when requests arrive, all the way down to
-**zero pods** when nobody's asking. KEDA does the scaling, reading the Prometheus metrics that
-project 4 set up. Same `vllm-serving-eks` cluster as everything else.
+**zero pods** when nobody's asking. KEDA does the scaling, reading Prometheus metrics.
+
+**Standalone:** this project owns its VPC, EKS cluster, GPU nodes, GPU Operator and KEDA via
+its own Terraform (`terraform/`) in its own HCP workspace (`llm-autoscaling-keda`). It shares
+nothing with projects 1 or 4. `values.yaml` carries the same monitoring stack project 4 built,
+because KEDA's triggers *are* Prometheus queries — no Prometheus, nothing to scale on.
 
 **Done when:** the `qwen-1p5b` engine walks 0 → 1 → 2 → 0 on its own, driven by request rate and
 queue depth, with no `kubectl scale` from me.
 
 ## Hardware
 
-Reuses the 2× **g6.xlarge** (L4) nodes. Scale-to-zero needs no extra GPU, and scaling out to two
-replicas uses the card freed up by parking the 7b engine.
+2× **g6.xlarge** (L4 24GB, ~$0.805/hr each), set by `gpu_node_count` in
+`terraform/variables.tf`. Scale-to-zero needs no extra GPU; scaling out to two replicas uses
+the card freed up by parking the 7b engine.
 
 ## Why two triggers instead of one
 
@@ -29,16 +34,28 @@ KEDA takes whichever of the two asks for more replicas.
 
 ## Deploy
 
+Prereqs: `aws` CLI configured, and an HCP Terraform workspace named `llm-autoscaling-keda` in
+the `Shikha_Projects` org with **Execution Mode = Local**.
+
 ```bash
-# 1. Install KEDA (one-time)
-helm repo add kedacore https://kedacore.github.io/charts && helm repo update
-helm install keda kedacore/keda --namespace keda --create-namespace
+# 1. Infrastructure: VPC, EKS, system node, 2x GPU node, NVIDIA GPU Operator, and KEDA.
+#    KEDA is installed here, not by hand — it's a platform component like the GPU Operator,
+#    and it's what creates the ScaledObject CRD used in step 3.
+cd terraform && terraform init && terraform apply
+terraform output -raw configure_kubectl | bash
+cd ..
+
+# 1b. Then the vLLM stack WITH Prometheus — KEDA scales on Prometheus queries, so the
+#     monitoring stack is a hard dependency, not an optional extra.
+#     --repo resolves the chart directly — no `helm repo add`, no local cache to drift.
+helm install vllm vllm-stack \
+  --repo https://vllm-project.github.io/production-stack -f values.yaml
 
 # 2. Free a GPU for the second replica by parking the 7b engine
 kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=0
 
 # 3. Apply the autoscaler
-kubectl apply -f keda-scaledobject.yaml
+kubectl apply -f k8s/keda-scaledobject.yaml
 
 # 4. KEDA creates an HPA under the hood. Both should exist.
 kubectl get scaledobject,hpa
@@ -110,12 +127,12 @@ don't exist at zero replicas, which is the whole reason reactivation uses the ro
 
 ```bash
 # --- install (one-time) ---
-helm repo add kedacore https://kedacore.github.io/charts && helm repo update
-helm install keda kedacore/keda --namespace keda --create-namespace
+cd terraform && terraform apply && cd ..    # cluster + GPU Operator + KEDA
+helm install vllm vllm-stack --repo https://vllm-project.github.io/production-stack -f values.yaml
 
 # --- deploy ---
 kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=0   # park 7b, free a GPU
-kubectl apply -f keda-scaledobject.yaml
+kubectl apply -f k8s/keda-scaledobject.yaml
 
 # --- inspect ---
 kubectl get scaledobject,hpa                                        # KEDA object + generated HPA
@@ -127,7 +144,7 @@ kubectl get hpa keda-hpa-vllm-qwen-1p5b -o wide                     # metric val
 DURATION=180 RPS=8 MODEL="Qwen/Qwen2.5-1.5B-Instruct" bash scripts/generate-load.sh
 
 # --- teardown ---
-kubectl delete -f keda-scaledobject.yaml
+kubectl delete -f k8s/keda-scaledobject.yaml
 kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=1   # restore 7b
 ```
 
@@ -149,7 +166,18 @@ kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=1   # restore 7
 ## Teardown
 
 ```bash
-kubectl delete -f keda-scaledobject.yaml
+# Just stop autoscaling, keep the cluster
+kubectl delete -f k8s/keda-scaledobject.yaml
 kubectl scale deploy/vllm-qwen-7b-awq-deployment-vllm --replicas=1   # restore the 7b engine
-# helm uninstall keda -n keda   # only if removing KEDA entirely
+
+# Park the GPUs between sessions (~$1.61/hr of the ~$1.85/hr)
+cd terraform && terraform output -raw scale_gpus_to_zero | bash
+
+# Done for good
+helm uninstall vllm
+cd terraform && terraform destroy    # also removes KEDA, cluster, VPC, NAT
 ```
+
+KEDA is no longer a `helm uninstall` — Terraform owns it, so `terraform destroy` takes it.
+Uninstall the vLLM release *before* destroying, or the kube-prometheus-stack CRDs and any
+LoadBalancer-held ENIs can stall the VPC delete.

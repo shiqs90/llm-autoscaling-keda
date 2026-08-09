@@ -1,0 +1,14 @@
+# Personal build notes — not for the public repo
+PROJECT8-SUMMARY.md
+
+.DS_Store
+CLAUDE.md
+*.pdf
+
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+*.tfvars
+crash.log
