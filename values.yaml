@@ -8,6 +8,7 @@
 # - kube-prometheus-stack subchart (Prometheus + Grafana) on the system node
 # - ServiceMonitors so Prometheus scrapes vLLM engines + router (TTFT, KV-cache, tokens/s)
 # - an extra scrape job for the DCGM exporter (GPU util/mem) the GPU Operator already runs
+#For details, refer- https://github.com/vllm-project/production-stack
 
 servingEngineSpec:
   runtimeClassName: "nvidia"

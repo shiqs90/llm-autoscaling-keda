@@ -37,6 +37,9 @@ spec:
         query: sum(rate(vllm:num_incoming_requests_total{model="Qwen/Qwen2.5-1.5B-Instruct"}[1m]))
         threshold: "2"            # target ~2 req/s per replica (scale-out lever)
         activationThreshold: "0.1" # any real traffic (>0.1 req/s) wakes it from 0
+                # Prometheus scrapes the router directly via routerSpec.serviceMonitor — so this metric survives at 0 engine replicas.
+        #Incoming req rate ( req/s)
+
     # 2) QUEUE DEPTH on the live engine (drives scale-out under backpressure)
     - type: prometheus
       metadata:
@@ -44,3 +47,5 @@ spec:
         metricName: queue_depth_1p5b
         query: sum(vllm:num_requests_waiting{model_name="Qwen/Qwen2.5-1.5B-Instruct"})
         threshold: "3"            # >3 requests queued per replica -> add a replica
+        #Queue length or queue depth specifying how many req are waiting in the queue right now.
+        #With queue, we mean vLLM's scheduler waiting queue — an in-memory deque inside each engine pod's Python process. Not a Kubernetes queue, not a router queue, not a broker like SQS/Kafka
